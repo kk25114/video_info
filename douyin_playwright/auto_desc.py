@@ -1,8 +1,7 @@
-"""自动从 2.sunrich 最新文稿提取简介与话题，生成 45 字内描述。"""
+"""自动从 2.sunrich 最新文稿提取简介与话题，生成 50 字内描述。"""
 
 from __future__ import annotations
 
-import os
 import json
 import re
 from pathlib import Path
@@ -18,7 +17,6 @@ API_URL = f"{DEEPSEEK_BASE_URL}/chat/completions"
 MODEL = "deepseek-v4-flash"
 MAX_CHARS = 50
 TOPIC_MAX = 5
-USE_TUN_MODE = os.environ.get("VIDEO_INFO_USE_TUN", "").strip().lower() not in ("", "0", "false", "no")
 
 
 def _load_api_key() -> Optional[str]:
@@ -206,35 +204,6 @@ def _call_deepseek(api_key: str, intro: str, topics: str, max_chars: int) -> Tup
     summary = _shorten_without_cut(_clean_text(summary), max_chars)
     topics_line = _limit_topics(_clean_text(topics_line), TOPIC_MAX)
     return summary, topics_line
-
-
-def _fallback_summary(intro: str, topics: str, max_chars: int) -> Tuple[str, str]:
-    intro_clean = re.sub(r"\s+", "", intro)
-    summary = _shorten_without_cut(_clean_text(intro_clean), max_chars)
-
-    topics_tokens = []
-    for token in topics.split():
-        clean = token.strip()
-        if clean:
-            topics_tokens.append(clean)
-    # 限制最多 N 个话题
-    topics_tokens = topics_tokens[:TOPIC_MAX]
-    topics_str = ""
-    current = []
-    total_length = 0
-    for token in topics_tokens:
-        token_len = len(token)
-        if total_length == 0:
-            candidate_len = token_len
-        else:
-            candidate_len = total_length + 1 + token_len
-        if total_length != 0 and candidate_len > max_chars:
-            break
-        current.append(token)
-        total_length = candidate_len
-
-    topics_str = _clean_text(" ".join(current))
-    return summary, topics_str
 
 
 def generate_summary_and_topics(

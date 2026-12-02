@@ -151,8 +151,6 @@ if [[ -n "$LATEST_MD" && -n "$LATEST_WAV" ]]; then
     --max-materials 5
   )
 
-  echo "🌐 公众号正文使用 Windows 默认浏览器，并复用固定的验证会话"
-
   # 语音时长近似成片时长，用于安排素材的出现时间。
   if AUDIO_DURATION=$(/usr/bin/ffprobe -v error -show_entries format=duration \
     -of default=noprint_wrappers=1:nokey=1 "$LATEST_WAV" 2>/dev/null) &&
@@ -160,8 +158,8 @@ if [[ -n "$LATEST_MD" && -n "$LATEST_WAV" ]]; then
     SEARCH_ARGS+=(--video-duration "$AUDIO_DURATION")
   fi
 
-  echo "🔎 按最新文稿搜索图片素材: $LATEST_MD"
-  if ! /usr/bin/python3 mk_video/search_materials.py "${SEARCH_ARGS[@]}"; then
+  echo "🔎 按最新文稿与字幕搜索图片素材: $LATEST_MD"
+  if ! /usr/bin/python3 mk_video/photo_materials.py "${SEARCH_ARGS[@]}"; then
     echo "⚠️ 本次没有生成可用素材清单，发布将继续使用现有视频背景。"
   fi
 fi

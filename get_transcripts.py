@@ -37,6 +37,7 @@ import json
 import requests
 import subprocess
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from youtube_transcript_api import YouTubeTranscriptApi
 from youtube_transcript_api.proxies import GenericProxyConfig
@@ -180,23 +181,6 @@ def fetch_youtube_transcript_text(video_id):
     )
     return '\n\n'.join(item.text for item in transcript)
 
-def _read_json_bool(obj, key, default=None):
-    try:
-        val = obj.get(key)
-        if isinstance(val, bool):
-            return val
-        if isinstance(val, str):
-            low = val.strip().lower()
-            if low in ("1", "true", "yes", "on"): return True
-            if low in ("0", "false", "no", "off"): return False
-    except Exception:
-        pass
-    return default
-
-def should_deepseek_use_proxy(default=False):
-    """DeepSeek 固定直连，不读取环境代理或 config.json 的 DEEPSEEK_USE_PROXY。"""
-    return False
-
 def build_deepseek_session():
     """创建用于访问 DeepSeek 的会话。DeepSeek 固定直连。"""
     s = requests.Session()
@@ -267,8 +251,17 @@ def build_youtube_audio_download_strategies(
     audio_path: str,
     runtime_args: list[str],
 ) -> list[tuple[str, list[str]]]:
-    """优先试 mweb 兼容流；其无可用格式时回退到默认 HTTPS 音频格式。"""
+    """优先使用默认 HTTPS 音频格式（避免 mweb/18 频繁触发 JS challenge 失败浪费时间）；失败时回退到 mweb/18 兼容流。"""
     return [
+        (
+            "默认HTTPS音频格式",
+            build_youtube_audio_download_cmd(
+                video_url,
+                audio_path,
+                runtime_args,
+                [],
+            ),
+        ),
         (
             "兼容流(mweb/18,不带cookies)",
             build_youtube_audio_download_cmd(
@@ -278,15 +271,6 @@ def build_youtube_audio_download_strategies(
                 [],
                 player_client='mweb',
                 format_selector=YTDLP_MWEB_FALLBACK_FORMAT,
-            ),
-        ),
-        (
-            "默认HTTPS音频格式",
-            build_youtube_audio_download_cmd(
-                video_url,
-                audio_path,
-                runtime_args,
-                [],
             ),
         ),
     ]
@@ -427,71 +411,6 @@ def format_transcript_text(text, asr_provider='whisper'):
         return text.strip()
         
     return text
-
-def summarize_with_deepseek(transcript_text):
-    """使用 DeepSeek API 生成文本摘要。"""
-    print("--> 正在尝试使用 DeepSeek API 生成摘要...")
-    
-    config_path = 'config.json'
-    api_key = None
-    
-    if os.path.exists(config_path):
-        with open(config_path, 'r', encoding='utf-8') as f:
-            try:
-                config = json.load(f)
-                api_key = config.get("DEEPSEEK_API_KEY")
-            except json.JSONDecodeError:
-                print(f"    -> 警告: '{config_path}' 文件格式错误，不是有效的 JSON。")
-    
-    if not api_key:
-        print(f"    -> 警告: 未在 '{config_path}' 文件中找到 'DEEPSEEK_API_KEY'。已跳过摘要生成。")
-        print(f"    -> 请确保 '{config_path}' 文件存在且包含您的密钥，格式如下:")
-        print('    -> {"DEEPSEEK_API_KEY": "sk-xxxxxxxxxxxxxxxxxxxx"}')
-        return None
-
-    api_url = DEEPSEEK_CHAT_COMPLETIONS_URL
-    
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    
-    prompt = (
-        "你是一个专业的中文内容编辑，擅长从视频文稿中提炼核心信息。\n"
-        "请根据以下视频文稿，生成一个简洁、流畅、分为三个段落的摘要。\n"
-        "摘要应准确地反映视频的主要内容、关键论点和结论，避免加入自己的观点或猜测。\n"
-        "--- 文稿开始 ---\n"
-        f"{transcript_text}\n"
-        "--- 文稿结束 ---\n"
-        "请输出三个段落的摘要："
-    )
-
-    data = {
-        "model": DEEPSEEK_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-    }
-
-    try:
-        print(f"    1/2: 正在向 DeepSeek API ({DEEPSEEK_MODEL}) 发送请求...")
-        session = build_deepseek_session()
-        response = session.post(api_url, headers=headers, json=data, timeout=180)
-        response.raise_for_status()
-        print("    2/2: 已收到 API 响应。")
-        
-        result = response.json()
-        summary = result['choices'][0]['message']['content'].strip()
-        return summary
-
-    except requests.exceptions.RequestException as e:
-        print(f"    -> 错误: 调用 DeepSeek API 时出错: {e}")
-        if hasattr(e, 'response') and e.response:
-            print(f"    -> 响应内容: {e.response.text}")
-        return None
-    except (KeyError, IndexError) as e:
-        print(f"    -> 错误: 解析 API 响应失败: {e}")
-        if 'response' in locals():
-            print(f"    -> 完整响应: {response.text}")
-        return None
 
 def transcribe_audio_fallback(video_url, output_dir, base_filename, args):
     """使用指定的ASR引擎从音频转录文稿作为备用方案。"""
@@ -755,45 +674,91 @@ def generate_ai_summary(transcript_text):
             print(f"    -> 完整响应: {response.text}")
         return None
 
-def correct_transcript_with_deepseek(transcript_text):
-    """调用 DeepSeek API，对文稿进行错别字校正，并保持原有段落结构。"""
-    print("--> 正在使用 DeepSeek API 进行错别字校正...")
+def _split_text_for_correction(transcript_text: str, target_chars: int = 1600) -> list[str]:
+    """按段落/句子将长文稿拆分为若干块，供并发调用 DeepSeek 校对。"""
+    text = (transcript_text or "").strip()
+    if not text or len(text) <= int(target_chars * 1.35):
+        return [text] if text else []
 
-    api_key = get_deepseek_api_key()
+    units = []
+    for para in re.split(r"\n{2,}", text):
+        para = para.strip()
+        if not para:
+            continue
+        if len(para) <= target_chars:
+            units.append(para)
+        else:
+            for sent in re.split(r"(?<=[。！？；\n])", para):
+                if sent:
+                    units.append(sent)
 
-    if not api_key:
-        print("    -> 未找到 DEEPSEEK_API_KEY，跳过校正。")
-        return transcript_text
+    chunks = []
+    buf = ""
+    for unit in units:
+        sep = "\n\n" if (buf and "\n" not in unit and not buf.endswith(("，", "、"))) else ""
+        if buf and len(buf) + len(sep) + len(unit) > target_chars:
+            chunks.append(buf)
+            buf = unit
+        else:
+            buf = f"{buf}{sep}{unit}" if buf else unit
+    if buf:
+        chunks.append(buf)
+    return chunks or [text]
 
-    api_url = DEEPSEEK_CHAT_COMPLETIONS_URL
+
+def _correct_chunk_with_deepseek(chunk_text: str, api_key: str, chunk_idx: int, total_chunks: int) -> str:
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-
     prompt = (
         "你是一位专业的中文校对专家。请仔细检查并纠正下方文稿中的所有错别字、常见用词错误和明显的标点错误。日期,数字类型用数字标识出来。"
         "增加合理的段落，不要添加或删除内容，只做必要的文字校正。"
         "直接返回修订后的完整文稿，不要输出任何解释说明。\n\n"
         "--- 原文开始 ---\n"
-        f"{transcript_text}\n"
+        f"{chunk_text}\n"
         "--- 原文结束 ---"
     )
-
     data = {
         "model": DEEPSEEK_MODEL,
         "messages": [{"role": "user", "content": prompt}],
     }
-
     try:
         session = build_deepseek_session()
-        resp = session.post(api_url, headers=headers, json=data, timeout=180)
+        resp = session.post(DEEPSEEK_CHAT_COMPLETIONS_URL, headers=headers, json=data, timeout=180)
         resp.raise_for_status()
         corrected = resp.json()['choices'][0]['message']['content'].strip()
-        return corrected if corrected else transcript_text
+        return corrected if corrected else chunk_text
     except Exception as e:
-        print(f"    -> 校正失败: {e}，将使用原文。")
+        print(f"    -> 第 {chunk_idx}/{total_chunks} 段校正失败: {e}，将保留原文。")
+        return chunk_text
+
+
+def correct_transcript_with_deepseek(transcript_text, max_workers: int = 4):
+    """调用 DeepSeek API，对文稿进行错别字校正（长文自动分段并发），并保持原有段落结构。"""
+    api_key = get_deepseek_api_key()
+    if not api_key:
+        print("--> 正在使用 DeepSeek API 进行错别字校正...")
+        print("    -> 未找到 DEEPSEEK_API_KEY，跳过校正。")
         return transcript_text
+
+    chunks = _split_text_for_correction(transcript_text)
+    if not chunks:
+        return transcript_text
+
+    if len(chunks) == 1:
+        print("--> 正在使用 DeepSeek API 进行错别字校正...")
+        return _correct_chunk_with_deepseek(chunks[0], api_key, 1, 1)
+
+    workers = max(1, min(max_workers, len(chunks)))
+    print(f"--> 正在使用 DeepSeek API 进行错别字校正（{len(chunks)} 段 / {workers} 路并发）...")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(_correct_chunk_with_deepseek, chunk, api_key, idx + 1, len(chunks))
+            for idx, chunk in enumerate(chunks)
+        ]
+        corrected_chunks = [fut.result() for fut in futures]
+    return "\n\n".join(c for c in corrected_chunks if c)
 
 def main(args):
     """主执行函数。"""
@@ -887,10 +852,19 @@ def main(args):
 
         # 3. 如果成功获取文稿，则继续处理
         if transcript_text and transcript_text != "permanent_failure":
-            
-            # 可选错别字校正
-            if args.correct:
-                transcript_text = correct_transcript_with_deepseek(transcript_text)
+            ai_summary = None
+            if args.correct and args.summarize:
+                # 校正与简介/话题生成并行执行，避免串行等待两次 LLM 往返
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_correct = pool.submit(correct_transcript_with_deepseek, transcript_text)
+                    fut_summary = pool.submit(generate_ai_summary, transcript_text)
+                    transcript_text = fut_correct.result()
+                    ai_summary = fut_summary.result()
+            else:
+                if args.correct:
+                    transcript_text = correct_transcript_with_deepseek(transcript_text)
+                if args.summarize:
+                    ai_summary = generate_ai_summary(transcript_text)
 
             # 5. 构建基础 Markdown 内容
             filename = f"{str(next_file_index).zfill(4)}_{sanitized_title}.md"
@@ -899,23 +873,21 @@ def main(args):
             markdown_content = f"# {display_title}\n\n"
             markdown_content += "**原始链接:** （已隐藏）\n\n"
 
-            # 6. 如果需要，使用 AI 生成简介和话题，并插入
-            if args.summarize:
-                ai_summary = generate_ai_summary(transcript_text)
-                if ai_summary:
-                    summary_section = "---\n\n"
-                    if ai_summary.get("description"):
-                        summary_section += f"## 简介\n\n{ai_summary['description']}\n\n"
-                    if ai_summary.get("tags"):
-                        summary_section += f"## 话题\n\n"
-                        for tag in ai_summary['tags']:
-                            hashtag = tag.replace(' ', '')
-                            summary_section += f"- #{hashtag}\n"
-                        summary_section += "\n"
-                    summary_section += "---\n\n"
-                    
-                    # 将AI生成的部分插入到链接和文稿之间
-                    markdown_content += summary_section
+            # 6. 如果已生成 AI 简介和话题，则插入
+            if ai_summary:
+                summary_section = "---\n\n"
+                if ai_summary.get("description"):
+                    summary_section += f"## 简介\n\n{ai_summary['description']}\n\n"
+                if ai_summary.get("tags"):
+                    summary_section += f"## 话题\n\n"
+                    for tag in ai_summary['tags']:
+                        hashtag = tag.replace(' ', '')
+                        summary_section += f"- #{hashtag}\n"
+                    summary_section += "\n"
+                summary_section += "---\n\n"
+                
+                # 将AI生成的部分插入到链接和文稿之间
+                markdown_content += summary_section
 
             # 7. 添加 ASR 注意事项和文稿正文
             if is_from_asr:

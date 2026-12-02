@@ -59,17 +59,17 @@ class YoutubeDownloadStrategyTests(unittest.TestCase):
 
         self.assertEqual(
             [description for description, _command in strategies],
-            ['兼容流(mweb/18,不带cookies)', '默认HTTPS音频格式'],
+            ['默认HTTPS音频格式', '兼容流(mweb/18,不带cookies)'],
         )
-        command = strategies[0][1]
-        format_index = command.index('-f')
-        self.assertEqual(command[format_index + 1], '18')
-        self.assertNotIn('--cookies', command)
-        self.assertNotIn('bestaudio', command)
-        fallback = strategies[1][1]
-        self.assertEqual(fallback[fallback.index('-f') + 1],
+        primary = strategies[0][1]
+        self.assertEqual(primary[primary.index('-f') + 1],
                          'bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]/bestaudio/18/best[ext=mp4][protocol=https]/best')
-        self.assertNotIn('--extractor-args', fallback)
+        self.assertNotIn('--extractor-args', primary)
+        fallback = strategies[1][1]
+        format_index = fallback.index('-f')
+        self.assertEqual(fallback[format_index + 1], '18')
+        self.assertNotIn('--cookies', fallback)
+        self.assertNotIn('bestaudio', fallback)
 
     @patch('get_transcripts.get_youtube_po_token', return_value='token-value')
     def test_po_token_uses_client_and_gvs_scope(self, _token_mock):

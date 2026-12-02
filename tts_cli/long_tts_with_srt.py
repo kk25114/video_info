@@ -30,7 +30,6 @@ import datetime
 import subprocess
 import json
 import multiprocessing as mp
-import queue
 import traceback
 import azure.cognitiveservices.speech as speechsdk
 import socket
@@ -63,6 +62,7 @@ DEFAULT_CONFIG = {
     "autoSplitOnTimeout": True,
     "timeoutSplitLimit": 1200,
     "segmentTimeoutSeconds": 240,
+    "maxConcurrency": 3,
     "proxy": "",
     "bypassMicrosoftProxy": False
 }
@@ -120,6 +120,7 @@ PROACTIVE_SPLIT_LIMIT = int(cfg["proactiveSplitLimit"])
 AUTO_SPLIT_ON_TIMEOUT = bool(cfg["autoSplitOnTimeout"])
 TIMEOUT_SPLIT_LIMIT = int(cfg["timeoutSplitLimit"])
 SEGMENT_TIMEOUT_SECONDS = int(cfg["segmentTimeoutSeconds"])
+MAX_CONCURRENCY = max(1, int(cfg.get("maxConcurrency", 3)))
 PROXY           = cfg["proxy"]
 BYPASS_MS_PROXY = cfg["bypassMicrosoftProxy"]
 USE_TUN_MODE = os.environ.get("VIDEO_INFO_USE_TUN", "").strip().lower() not in ("", "0", "false", "no")
@@ -189,19 +190,6 @@ def _tls_probe(host: str, port: int = 443, timeout_s: float = 3.5) -> Tuple[bool
 
 def _tts_host(region: str) -> str:
     return f"{region}.tts.speech.microsoft.com"
-
-
-def merge_no_proxy(hosts):
-    """为 NO_PROXY / no_proxy 追加域名，确保 Azure 请求走直连"""
-    raw = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
-    exist = [h for h in raw.split(",") if h]
-    for h in hosts:
-        if h not in exist:
-            exist.append(h)
-    if exist:
-        joined = ",".join(exist)
-        os.environ["NO_PROXY"] = joined
-        os.environ["no_proxy"] = joined
 
 
 def setup_proxy():
@@ -468,149 +456,76 @@ def generate_srt(word_boundaries: List[tuple], srt_path: str):
     """根据词语时间戳列表生成 SRT 文件"""
     if not word_boundaries:
         return
-    
-    SUB_LINE_MAX_LEN = 25  # 每行字幕最大长度（中文字符）
-    PUNCTUATION = '。？！；…、，'  # 标点符号
-    SENTENCE_END = '。？！'  # 句子结束标点符号（优先断行）
+
+    SUB_LINE_MAX_LEN = 25
+    PUNCTUATION = '。？！；…、，'
+    SENTENCE_END = '。？！'
 
     srt_content = []
     sub_index = 1
     current_line_text = ''
     line_start_time = 0
-    last_punctuation_pos = -1  # 记录最后一个标点符号的位置
-    last_punctuation_word_idx = -1  # 记录最后一个标点符号对应的词索引
-    
+    last_punctuation_pos = -1
+    last_punctuation_word_idx = -1
+
+    def emit(start_ticks: int, end_ticks: int, text_value: str):
+        nonlocal sub_index
+        if not text_value:
+            return
+        srt_content.extend([
+            str(sub_index),
+            f"{format_time(start_ticks)} --> {format_time(end_ticks)}",
+            text_value,
+            '',
+        ])
+        sub_index += 1
+
+    def flush_at_last_punctuation():
+        nonlocal current_line_text, line_start_time, last_punctuation_pos, last_punctuation_word_idx
+        cut_text = current_line_text[:last_punctuation_pos]
+        remaining_text = current_line_text[last_punctuation_pos:]
+        if cut_text:
+            if last_punctuation_word_idx > 0:
+                prev_off, prev_dur, _ = word_boundaries[last_punctuation_word_idx - 1]
+                end_ticks = prev_off + prev_dur
+            else:
+                end_ticks = word_boundaries[last_punctuation_word_idx][0]
+            emit(line_start_time, end_ticks, cut_text)
+        current_line_text = remaining_text.lstrip(PUNCTUATION)
+        line_start_time = word_boundaries[last_punctuation_word_idx][0]
+        last_punctuation_pos = -1
+        last_punctuation_word_idx = -1
+
     for i, (audio_offset, duration, text) in enumerate(word_boundaries):
-        if not current_line_text:  # 新行开始
+        if not current_line_text:
             line_start_time = audio_offset
             last_punctuation_pos = -1
             last_punctuation_word_idx = -1
 
-        # 添加当前词语
         current_line_text += text
-        
-        # 检查当前词是否包含标点符号
+
         has_sentence_end = False
-        if any(p in text for p in PUNCTUATION):
-            # 找到标点符号在当前词中的位置
-            for j, char in enumerate(text):
-                if char in PUNCTUATION:
-                    # 标点符号的绝对位置是：之前文本长度 + 当前词中标点符号的位置
-                    last_punctuation_pos = len(current_line_text) - len(text) + j
-                    last_punctuation_word_idx = i
-                    # 检查是否是句子结束标点
-                    if char in SENTENCE_END:
-                        has_sentence_end = True
-                    break
+        for j, char in enumerate(text):
+            if char in PUNCTUATION:
+                last_punctuation_pos = len(current_line_text) - len(text) + j
+                last_punctuation_word_idx = i
+                has_sentence_end = char in SENTENCE_END
+                break
 
-        is_last_word = (i == len(word_boundaries) - 1)
-        
-        # 如果遇到句子结束标点，优先断行（除非当前行太短）
         if has_sentence_end and len(current_line_text) >= 10:
-            # 从句子结束标点前面切割
-            cut_text = current_line_text[:last_punctuation_pos]
-            remaining_text = current_line_text[last_punctuation_pos:]
-            
-            if cut_text:
-                start_time_str = format_time(line_start_time)
-                # 使用标点符号前一个词的结束时间
-                if last_punctuation_word_idx > 0:
-                    prev_audio_offset, prev_duration, _ = word_boundaries[last_punctuation_word_idx - 1]
-                    end_time_str = format_time(prev_audio_offset + prev_duration)
-                else:
-                    # 如果标点符号在第一个词中，使用该词的开始时间
-                    punct_audio_offset, _, _ = word_boundaries[last_punctuation_word_idx]
-                    end_time_str = format_time(punct_audio_offset)
-                
-                srt_content.append(str(sub_index))
-                srt_content.append(f"{start_time_str} --> {end_time_str}")
-                srt_content.append(cut_text)
-                srt_content.append('')
-                
-                sub_index += 1
-            
-            # 开始新行，剩余文本作为新行的开始
-            # 去除开头的标点符号
-            current_line_text = remaining_text.lstrip(PUNCTUATION)
-            # 新行开始时间是包含标点符号的词的开始时间
-            punct_audio_offset, _, _ = word_boundaries[last_punctuation_word_idx]
-            line_start_time = punct_audio_offset
-            
-            last_punctuation_pos = -1
-            last_punctuation_word_idx = -1
-        
-        # 如果超过长度限制
-        if len(current_line_text) > SUB_LINE_MAX_LEN:
-            # 如果有标点符号，从最后一个标点符号处切割
-            if last_punctuation_pos >= 0:
-                # 从标点符号前面切割（不包含标点符号）
-                cut_text = current_line_text[:last_punctuation_pos]
-                remaining_text = current_line_text[last_punctuation_pos:]
-                
-                if cut_text:
-                    start_time_str = format_time(line_start_time)
-                    # 使用标点符号前一个词的结束时间
-                    if last_punctuation_word_idx > 0:
-                        prev_audio_offset, prev_duration, _ = word_boundaries[last_punctuation_word_idx - 1]
-                        end_time_str = format_time(prev_audio_offset + prev_duration)
-                    else:
-                        # 如果标点符号在第一个词中，使用该词的开始时间
-                        punct_audio_offset, _, _ = word_boundaries[last_punctuation_word_idx]
-                        end_time_str = format_time(punct_audio_offset)
-                    
-                    srt_content.append(str(sub_index))
-                    srt_content.append(f"{start_time_str} --> {end_time_str}")
-                    srt_content.append(cut_text)
-                    srt_content.append('')
-                    
-                    sub_index += 1
-                
-                # 开始新行，剩余文本作为新行的开始
-                # 去除开头的标点符号
-                current_line_text = remaining_text.lstrip(PUNCTUATION)
-                # 新行开始时间是包含标点符号的词的开始时间
-                punct_audio_offset, _, _ = word_boundaries[last_punctuation_word_idx]
-                line_start_time = punct_audio_offset
-                
-                last_punctuation_pos = -1
-                last_punctuation_word_idx = -1
-            else:
-                # 没有标点符号，强制从当前位置切割
-                # 回退一个词
-                if i > 0:
-                    prev_audio_offset, prev_duration, prev_text = word_boundaries[i-1]
-                    cut_text = current_line_text[:-len(text)]
-                    
-                    # 去除首尾标点符号
-                    clean_cut_text = cut_text.strip(PUNCTUATION)
-                    if clean_cut_text:
-                        start_time_str = format_time(line_start_time)
-                        end_time_str = format_time(prev_audio_offset + prev_duration)
-                        
-                        srt_content.append(str(sub_index))
-                        srt_content.append(f"{start_time_str} --> {end_time_str}")
-                        srt_content.append(clean_cut_text)
-                        srt_content.append('')
-                        
-                        sub_index += 1
-                    
-                    # 开始新行，去除开头标点符号
-                    current_line_text = text.lstrip(PUNCTUATION)
-                    line_start_time = audio_offset
+            flush_at_last_punctuation()
 
-        # 如果是最后一个词，输出当前行
-        if is_last_word and current_line_text:
-            # 去除首尾的标点符号
-            clean_text = current_line_text.strip(PUNCTUATION)
-            
-            if clean_text:
-                start_time_str = format_time(line_start_time)
-                end_time_str = format_time(audio_offset + duration)
-                
-                srt_content.append(str(sub_index))
-                srt_content.append(f"{start_time_str} --> {end_time_str}")
-                srt_content.append(clean_text)
-                srt_content.append('')
+        if len(current_line_text) > SUB_LINE_MAX_LEN:
+            if last_punctuation_pos >= 0:
+                flush_at_last_punctuation()
+            elif i > 0:
+                prev_off, prev_dur, _ = word_boundaries[i - 1]
+                emit(line_start_time, prev_off + prev_dur, current_line_text[:-len(text)].strip(PUNCTUATION))
+                current_line_text = text.lstrip(PUNCTUATION)
+                line_start_time = audio_offset
+
+        if i == len(word_boundaries) - 1 and current_line_text:
+            emit(line_start_time, audio_offset + duration, current_line_text.strip(PUNCTUATION))
 
     with open(srt_path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(srt_content))
@@ -724,75 +639,38 @@ def _serialize_word_boundary(e) -> tuple:
     return (int(e.audio_offset), duration_ticks, e.text)
 
 
-def _synthesize_worker(ssml: str, outfile: str, result_queue):
+def _write_worker_result(result_file: str, payload: dict) -> None:
+    tmp_file = f"{result_file}.tmp"
+    with open(tmp_file, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+    os.replace(tmp_file, result_file)
+
+
+def _synthesize_worker(ssml: str, outfile: str, result_file: str, preferred_key_index: Optional[int] = None):
     boundaries = []
     try:
-        duration, key_index = synthesize(ssml, outfile, boundaries)
+        duration, key_index = synthesize(ssml, outfile, boundaries, preferred_key_index=preferred_key_index)
         duration_ticks = int(round(duration.total_seconds() * 10_000_000))
-        result_queue.put({
+        _write_worker_result(result_file, {
             "ok": True,
             "duration_ticks": duration_ticks,
             "boundaries": [_serialize_word_boundary(e) for e in boundaries],
             "key_index": key_index,
         })
     except Exception as e:
-        result_queue.put({
+        _write_worker_result(result_file, {
             "ok": False,
             "message": str(e),
             "traceback": traceback.format_exc(),
         })
 
 
-def synthesize_with_timeout(ssml: str, outfile: str, word_boundaries: list) -> datetime.timedelta:
-    """
-    Azure Speech SDK 的 speak_ssml_async(...).get() 偶尔不会按 SDK 配置超时返回。
-    用子进程包住单段合成，超时后终止子进程并重试，避免 cron 长时间挂起。
-    """
-    global ACTIVE_SPEECH_KEY_INDEX
-    if SEGMENT_TIMEOUT_SECONDS <= 0:
-        duration, ACTIVE_SPEECH_KEY_INDEX = synthesize(ssml, outfile, word_boundaries)
-        return duration
-
-    attempt = 0
-    while True:
-        if attempt > 0 and os.path.exists(outfile):
-            os.remove(outfile)
-
-        result_queue = mp.Queue(maxsize=1)
-        proc = mp.Process(target=_synthesize_worker, args=(ssml, outfile, result_queue))
-        proc.start()
-        proc.join(SEGMENT_TIMEOUT_SECONDS)
-
-        if proc.is_alive():
-            proc.terminate()
-            proc.join(10)
-            if proc.is_alive():
-                proc.kill()
-                proc.join()
-            attempt += 1
-            if os.path.exists(outfile):
-                os.remove(outfile)
-            if attempt > RETRY_COUNT:
-                raise RuntimeError(f"Segment timeout after {SEGMENT_TIMEOUT_SECONDS}s")
-            print(f"[看门狗重试] 单段合成超过 {SEGMENT_TIMEOUT_SECONDS}s，已终止并重试 {attempt}/{RETRY_COUNT}，{RETRY_INTERVAL}s 后重试")
-            time.sleep(RETRY_INTERVAL)
-            continue
-
-        try:
-            result = result_queue.get_nowait()
-        except queue.Empty:
-            raise RuntimeError(f"Segment worker exited without result, exitcode={proc.exitcode}")
-
-        if result.get("ok"):
-            word_boundaries.clear()
-            word_boundaries.extend(result["boundaries"])
-            ACTIVE_SPEECH_KEY_INDEX = result.get("key_index", ACTIVE_SPEECH_KEY_INDEX)
-            return datetime.timedelta(seconds=result["duration_ticks"] / 10_000_000)
-
-        raise RuntimeError(result.get("message") or result.get("traceback") or "Segment worker failed")
-
-
-def synthesize(ssml: str, outfile: str, word_boundaries: list) -> tuple[datetime.timedelta, int]:
+def synthesize(
+    ssml: str,
+    outfile: str,
+    word_boundaries: list,
+    preferred_key_index: Optional[int] = None,
+) -> tuple[datetime.timedelta, int]:
     """
     调用 Azure Speech SDK 合成 ssml 保存为 outfile，
     并捕获词语时间戳。
@@ -821,8 +699,13 @@ def synthesize(ssml: str, outfile: str, word_boundaries: list) -> tuple[datetime
 
     bypass_modes = BYPASS_MODE_CANDIDATES
     bypass_idx = 0
-    key_order = list(range(ACTIVE_SPEECH_KEY_INDEX, len(SPEECH_KEYS)))
-    key_order.extend(range(0, ACTIVE_SPEECH_KEY_INDEX))
+    start_key = (
+        preferred_key_index % len(SPEECH_KEYS)
+        if preferred_key_index is not None
+        else ACTIVE_SPEECH_KEY_INDEX
+    )
+    key_order = list(range(start_key, len(SPEECH_KEYS)))
+    key_order.extend(range(0, start_key))
     key_pos = 0
 
     attempt = 0
@@ -905,6 +788,173 @@ def concat_wav(parts: list, output: str):
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     os.remove(concat_txt)
 
+def synthesize_segments_parallel(segments: List[str], max_concurrency: int = MAX_CONCURRENCY):
+    """在主进程中并发调度最多 max_concurrency 个子进程合成各段，按原始顺序返回结果。"""
+    global ACTIVE_SPEECH_KEY_INDEX
+    if SEGMENT_TIMEOUT_SECONDS <= 0:
+        ordered_results = []
+        for idx, seg in enumerate(segments):
+            out = os.path.join(SAVE_DIR, f"chunk_{os.getpid()}_{idx + 1:03d}.wav")
+            print(f"  [{idx+1}/{len(segments)}] 合成中 …")
+            chunk_boundaries = []
+            chunk_duration, ACTIVE_SPEECH_KEY_INDEX = synthesize(build_ssml(seg), out, chunk_boundaries)
+            ordered_results.append((out, int(round(chunk_duration.total_seconds() * 10_000_000)), chunk_boundaries))
+        return ordered_results
+
+    workers = max(1, min(int(max_concurrency), len(segments)))
+    if workers > 1:
+        print(f"⚡ 启用 {workers} 路并发合成（共 {len(segments)} 段）…")
+    run_tag = f"{os.getpid()}_{int(time.time())}"
+    pending = [
+        {
+            "order_key": (idx,),
+            "label": f"{idx + 1}/{len(segments)}",
+            "text": seg,
+            "attempt": 0,
+            "key_idx": idx % len(SPEECH_KEYS),
+            "ready_at": 0.0,
+        }
+        for idx, seg in enumerate(segments)
+    ]
+    active = []
+    completed = []
+    created_files = []
+    result_files = []
+    seq_no = 0
+
+    def remove_if_exists(path: str):
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def terminate_all_active():
+        for entry in active:
+            proc = entry["proc"]
+            if proc.is_alive():
+                proc.terminate()
+        for entry in active:
+            proc = entry["proc"]
+            proc.join(5)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+
+    try:
+        while pending or active:
+            now = time.monotonic()
+            # 启动空闲槽位
+            while len(active) < workers and pending:
+                ready_idx = next((idx for idx, t in enumerate(pending) if t["ready_at"] <= now), None)
+                if ready_idx is None:
+                    break
+                task = pending.pop(ready_idx)
+                seq_no += 1
+                outfile = os.path.join(SAVE_DIR, f"chunk_{run_tag}_{seq_no:04d}.wav")
+                result_file = f"{outfile}.result.json"
+                created_files.append(outfile)
+                result_files.extend([result_file, f"{result_file}.tmp"])
+                remove_if_exists(outfile)
+                remove_if_exists(result_file)
+                proc = mp.Process(
+                    target=_synthesize_worker,
+                    args=(build_ssml(task["text"]), outfile, result_file, task["key_idx"]),
+                )
+                print(f"  [{task['label']}] 合成中 …")
+                proc.start()
+                active.append({
+                    "task": task,
+                    "outfile": outfile,
+                    "result_file": result_file,
+                    "proc": proc,
+                    "started_at": time.monotonic(),
+                })
+
+            # 检查运行中的子进程
+            still_active = []
+            now = time.monotonic()
+            for entry in active:
+                proc = entry["proc"]
+                task = entry["task"]
+                outfile = entry["outfile"]
+                result_file = entry["result_file"]
+
+                if proc.is_alive():
+                    if now - entry["started_at"] >= SEGMENT_TIMEOUT_SECONDS:
+                        proc.terminate()
+                        proc.join(10)
+                        if proc.is_alive():
+                            proc.kill()
+                            proc.join()
+                        remove_if_exists(outfile)
+                        remove_if_exists(result_file)
+                        task["attempt"] += 1
+                        if task["attempt"] > RETRY_COUNT:
+                            raise RuntimeError(f"Segment {task['label']} timeout after {SEGMENT_TIMEOUT_SECONDS}s")
+                        print(f"[看门狗重试] 段 {task['label']} 超过 {SEGMENT_TIMEOUT_SECONDS}s，{RETRY_INTERVAL}s 后重试 ({task['attempt']}/{RETRY_COUNT})")
+                        task["ready_at"] = time.monotonic() + RETRY_INTERVAL
+                        pending.insert(0, task)
+                    else:
+                        still_active.append(entry)
+                    continue
+
+                proc.join()
+                if not os.path.isfile(result_file):
+                    raise RuntimeError(f"Segment {task['label']} worker exited without result, exitcode={proc.exitcode}")
+                with open(result_file, "r", encoding="utf-8") as fh:
+                    result = json.load(fh)
+                remove_if_exists(result_file)
+
+                if result.get("ok"):
+                    ACTIVE_SPEECH_KEY_INDEX = result.get("key_index", ACTIVE_SPEECH_KEY_INDEX)
+                    boundaries = [tuple(b) for b in result["boundaries"]]
+                    completed.append((task["order_key"], outfile, result["duration_ticks"], boundaries))
+                    continue
+
+                msg = result.get("message") or result.get("traceback") or "Segment worker failed"
+                remove_if_exists(outfile)
+                if AUTO_SPLIT_ON_TIMEOUT and _is_text_synthesis_timeout(msg):
+                    seg = task["text"]
+                    new_limit = TIMEOUT_SPLIT_LIMIT
+                    if TIMEOUT_SPLIT_LIMIT <= 0:
+                        new_limit = 0
+                    elif len(seg) <= TIMEOUT_SPLIT_LIMIT:
+                        new_limit = max(200, int(len(seg) * 0.6))
+                    smaller = split_text(seg, limit=new_limit)
+                    if len(smaller) > 1:
+                        print(f"[自动切分] 段 {task['label']} 疑似超时，拆成 {len(smaller)} 段重试（limit={new_limit}）")
+                        sub_tasks = [
+                            {
+                                "order_key": task["order_key"] + (sub_idx,),
+                                "label": f"{task['label']}.{sub_idx + 1}",
+                                "text": sub_seg,
+                                "attempt": 0,
+                                "key_idx": (task["key_idx"] + sub_idx) % len(SPEECH_KEYS),
+                                "ready_at": 0.0,
+                            }
+                            for sub_idx, sub_seg in enumerate(smaller)
+                        ]
+                        pending = sub_tasks + pending
+                        continue
+                raise RuntimeError(msg)
+
+            active = still_active
+            if active or pending:
+                time.sleep(0.05)
+    except Exception:
+        terminate_all_active()
+        for f in created_files + result_files:
+            remove_if_exists(f)
+        raise
+    finally:
+        for f in result_files:
+            remove_if_exists(f)
+
+    completed.sort(key=lambda item: item[0])
+    return [(outfile, dur_ticks, boundaries) for _key, outfile, dur_ticks, boundaries in completed]
+
+
 # ========= 3. 主入口 =========
 
 def main():
@@ -979,51 +1029,25 @@ def main():
     all_word_boundaries = []
     total_duration_ticks = 0  # int, 100ns ticks
 
-    i = 0
-    while i < len(segments):
-        seg = segments[i]
-        chunk_idx = len(chunk_files) + 1
-        out = os.path.join(SAVE_DIR, f"chunk_{chunk_idx:03}.wav")
-        print(f"  [{i+1}/{len(segments)}] 合成中 …")
-
-        chunk_boundaries = []
-        try:
-            chunk_duration = synthesize_with_timeout(build_ssml(seg), out, chunk_boundaries)
-        except Exception as e:
-            msg = str(e)
-            if AUTO_SPLIT_ON_TIMEOUT and _is_text_synthesis_timeout(msg):
-                # 若当前段已经不超过 TIMEOUT_SPLIT_LIMIT，仍可能因网络/阈值导致超时；
-                # 此时用更小的动态 limit 再拆一轮，避免反复卡死在同一个段长度上。
-                new_limit = TIMEOUT_SPLIT_LIMIT
-                if TIMEOUT_SPLIT_LIMIT <= 0:
-                    new_limit = 0
-                elif len(seg) <= TIMEOUT_SPLIT_LIMIT:
-                    new_limit = max(200, int(len(seg) * 0.6))
-                smaller = split_text(seg, limit=new_limit)
-                if len(smaller) > 1:
-                    print(f"[自动切分] 当前段疑似超时，拆成 {len(smaller)} 段后重试（limit={new_limit}）")
-                    segments = segments[:i] + smaller + segments[i+1:]
-                    continue
-            raise
-
+    segment_results = synthesize_segments_parallel(segments, max_concurrency=MAX_CONCURRENCY)
+    for out, duration_ticks, chunk_boundaries in segment_results:
         # 为每个词语事件添加时间偏移并保存
         for e in chunk_boundaries:
             if isinstance(e, tuple):
-                audio_offset, duration_ticks, text = e
+                audio_offset, word_dur_ticks, word_text = e
             else:
                 audio_offset = int(e.audio_offset)
-                duration_ticks = int(round(e.duration.total_seconds() * 10_000_000))
-                text = e.text
+                word_dur_ticks = int(round(e.duration.total_seconds() * 10_000_000))
+                word_text = e.text
             adjusted_event = (
                 int(audio_offset) + total_duration_ticks,
-                duration_ticks,
-                text,
+                word_dur_ticks,
+                word_text,
             )
             all_word_boundaries.append(adjusted_event)
 
         chunk_files.append(out)
-        total_duration_ticks += int(round(chunk_duration.total_seconds() * 10_000_000))
-        i += 1
+        total_duration_ticks += int(duration_ticks)
 
     # 确定输出文件名和路径
     if custom_output:
@@ -1032,8 +1056,9 @@ def main():
         else:
             # 如果是相对路径，直接使用（因为 wrap_sunrich.sh 已经包含了完整路径）
             final_file = custom_output
-            # 确保输出目录存在
-            os.makedirs(os.path.dirname(final_file), exist_ok=True)
+            parent_dir = os.path.dirname(final_file)
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
     else:
         # 使用与输入md文件同名的文件名
         base_name = os.path.splitext(os.path.basename(txt_path))[0]
