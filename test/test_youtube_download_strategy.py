@@ -71,6 +71,21 @@ class YoutubeDownloadStrategyTests(unittest.TestCase):
         self.assertNotIn('--cookies', fallback)
         self.assertNotIn('bestaudio', fallback)
 
+    @patch('get_transcripts.get_youtube_po_token', return_value=None)
+    def test_audio_download_includes_cookie_fallback_when_provided(self, _token_mock):
+        strategies = build_youtube_audio_download_strategies(
+            'https://www.youtube.com/watch?v=Sotw8i4nlgU',
+            '/tmp/audio.mp3',
+            [],
+            ['--cookies', '/tmp/cookies.txt'],
+        )
+        self.assertEqual(
+            [description for description, _command in strategies],
+            ['默认HTTPS音频格式', '默认HTTPS音频格式(带cookies)', '兼容流(mweb/18,不带cookies)'],
+        )
+        self.assertIn('--cookies', strategies[1][1])
+        self.assertIn('/tmp/cookies.txt', strategies[1][1])
+
     @patch('get_transcripts.get_youtube_po_token', return_value='token-value')
     def test_po_token_uses_client_and_gvs_scope(self, _token_mock):
         self.assertEqual(

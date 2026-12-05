@@ -93,6 +93,14 @@ FUNASR_MODEL_CACHE_NAMES = {
 }
 
 
+def get_yt_dlp_bin() -> str:
+    """优先使用 ~/.local/bin/yt-dlp（官方独立最新版，自带 Python 3.13+ 与最新 EJS），否则回退 PATH 中的 yt-dlp。"""
+    local_bin = os.path.expanduser('~/.local/bin/yt-dlp')
+    if os.path.isfile(local_bin) and os.access(local_bin, os.X_OK):
+        return local_bin
+    return shutil.which('yt-dlp') or 'yt-dlp'
+
+
 def get_yt_dlp_runtime_args():
     """优先启用 Node.js 运行时，避免 yt-dlp 在 YouTube 提取阶段缺少 JS 运行时。"""
     node_path = shutil.which('node')
@@ -226,7 +234,7 @@ def build_youtube_audio_download_cmd(
 ) -> list[str]:
     """构造音频下载命令，允许为兜底策略指定独立客户端和格式。"""
     # Keep unrelated plugins from invoking unavailable local services.
-    cmd = ['yt-dlp', '--no-plugin-dirs']
+    cmd = [get_yt_dlp_bin(), '--no-plugin-dirs']
     if with_cookies and cookies_args:
         cmd.extend(cookies_args)
     cmd.extend([
@@ -250,9 +258,10 @@ def build_youtube_audio_download_strategies(
     video_url: str,
     audio_path: str,
     runtime_args: list[str],
+    cookies_args: list[str] | None = None,
 ) -> list[tuple[str, list[str]]]:
-    """优先使用默认 HTTPS 音频格式（避免 mweb/18 频繁触发 JS challenge 失败浪费时间）；失败时回退到 mweb/18 兼容流。"""
-    return [
+    """优先使用默认 HTTPS 音频格式；遇到风控时回退到带 cookies 的默认格式与 mweb/18 兼容流。"""
+    strategies = [
         (
             "默认HTTPS音频格式",
             build_youtube_audio_download_cmd(
@@ -262,6 +271,21 @@ def build_youtube_audio_download_strategies(
                 [],
             ),
         ),
+    ]
+    if cookies_args:
+        strategies.append(
+            (
+                "默认HTTPS音频格式(带cookies)",
+                build_youtube_audio_download_cmd(
+                    video_url,
+                    audio_path,
+                    runtime_args,
+                    cookies_args,
+                    with_cookies=True,
+                ),
+            )
+        )
+    strategies.append(
         (
             "兼容流(mweb/18,不带cookies)",
             build_youtube_audio_download_cmd(
@@ -272,13 +296,14 @@ def build_youtube_audio_download_strategies(
                 player_client='mweb',
                 format_selector=YTDLP_MWEB_FALLBACK_FORMAT,
             ),
-        ),
-    ]
+        )
+    )
+    return strategies
 
 
 def check_dependencies():
     """检查脚本所需的外部命令行工具是否存在。"""
-    if not shutil.which('yt-dlp'):
+    if not shutil.which(get_yt_dlp_bin()):
         print("错误: 核心依赖 'yt-dlp' 未找到。")
         print("请确保 yt-dlp 已安装并位于您系统的 PATH 环境变量中。")
         print("安装指南: https://github.com/yt-dlp/yt-dlp")
@@ -334,7 +359,7 @@ def get_video_links_from_url(youtube_url, output_dir=None, candidate_size: int =
     try:
         # 构造 yt-dlp 命令（列表阶段不强制客户端，避免无谓的 403）
         command = [
-            'yt-dlp',
+            get_yt_dlp_bin(),
             *get_youtube_proxy_args(),
             *get_yt_dlp_runtime_args(),
             *get_youtube_cookies_args(),
@@ -424,10 +449,12 @@ def transcribe_audio_fallback(video_url, output_dir, base_filename, args):
         # 1. 下载音频
         print(f"    1/3: 正在下载音频: {video_url}")
         runtime_args = get_yt_dlp_runtime_args()
+        cookies_args = get_youtube_cookies_args()
         strategies = build_youtube_audio_download_strategies(
             video_url,
             audio_path,
             runtime_args,
+            cookies_args,
         )
 
         last_err = None
@@ -573,7 +600,7 @@ def get_video_title(video_url):
     for desc, extra_args in attempts:
         try:
             command = [
-                'yt-dlp',
+                get_yt_dlp_bin(),
                 *get_youtube_proxy_args(),
                 *runtime_args,
                 *extra_args,

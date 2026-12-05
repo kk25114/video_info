@@ -1,27 +1,40 @@
 #!/usr/bin/env python3
 # coding: utf-8
-"""按文稿关键词抓取新闻配图，写入视频叠图素材（materials.json）。
+"""按文稿关键词抓取最新新闻配图，写入视频叠图素材（materials.json）。
 
-图源：360 图片搜索接口（国内可达、优先新闻站点图）。
+图源：Bing 图片搜索（cn.bing.com 国内直连，优先近 7 天高清宽屏新闻图，每词命中 1 张最相关合格图）。
 支持按 SRT 字幕内容匹配图片出现时间（展示时长默认 12 秒，画面居中）；
 未找到字幕时自动回退为全片均匀分布。
 
 用法：
   python3 mk_video/photo_materials.py --article '2.sunrich/0547_xxx.md' --video-duration 798.8
 """
-import argparse, hashlib, io, json, re, sys, time
+import argparse, hashlib, html, io, json, re, sys, time
 import urllib.parse, urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+      "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36")
 FRAME_W = 1280
 FRAME_H = 720
 IMAGE_FETCH_TIMEOUT = 8
-DOWNLOAD_WORKERS = 4
+BING_QUERY_INTERVAL = 0.5
+BING_RECENT_MINUTES = 10080  # 7 天
 DEFAULT_DISPLAY_SECONDS = 12.0
 MIN_START_SECONDS = 8.0  # 避开片头 5 秒标题大字
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_PROXY_OPENER = urllib.request.build_opener()
+_NEWS_DOMAINS = (
+    "sina.com.cn", "sohu.com", "163.com", "qq.com", "ifeng.com", "people.com.cn",
+    "xinhuanet.com", "thepaper.cn", "cctv.com", "chinanews.com", "youth.cn",
+    "cnr.cn", "chinadaily.com.cn", "huanqiu.com", "stcn.com", "yicai.com",
+    "chnfund.com", "nbd.com.cn", "cls.cn", "eastmoney.com", "caixin.com",
+    "wallstreetcn.com", "36kr.com", "reuters.com", "cnbc.com", "bloomberg.com",
+)
+_LOW_QUALITY_DOMAINS = (
+    "zhihu.com", "weibo.com", "douban.com", "xiaohongshu.com", "baijiahao",
+)
 
 _TITLE_STOPWORDS = {
     "图片", "高清", "素材", "新闻", "视觉", "中国", "图库", "下载", "原图",
@@ -32,11 +45,14 @@ _TITLE_STOPWORDS = {
 _QUERY_SUFFIXES = ("局", "厅", "委", "部", "网", "报", "图", "照", "片", "率", "税", "案", "员")
 
 
-def fetch(url, timeout=30, referer=None):
+def fetch(url, timeout=15, referer=None, *, direct=True):
     headers = {"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"}
     if referer:
         headers["Referer"] = referer
-    return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout).read()
+    req = urllib.request.Request(url, headers=headers)
+    opener = _DIRECT_OPENER if direct else _PROXY_OPENER
+    with opener.open(req, timeout=timeout) as resp:
+        return resp.read()
 
 
 def article_queries(md_text, limit=6):
@@ -55,35 +71,49 @@ def article_queries(md_text, limit=6):
     return out[:limit]
 
 
-def so360_images(query, limit=40):
-    """360 图片搜索（image.so.com/j），返回候选 [{img,title,link,w,h}]。"""
-    url = f"https://image.so.com/j?q={urllib.parse.quote(query)}&pn=0&rn={limit}"
+def bing_images(query, limit=15, *, recent_only=True):
+    """Bing 图片搜索（cn.bing.com 国内直连），返回按相关性与新闻源排序的候选列表。"""
+    qft = "+filterui:imagesize-large+filterui:aspect-wide"
+    if recent_only:
+        qft += f"+filterui:age-lt{BING_RECENT_MINUTES}"
+    url = (
+        f"https://cn.bing.com/images/async?q={urllib.parse.quote(query)}"
+        f"&first=0&count={limit}&qft={urllib.parse.quote(qft)}"
+    )
     try:
-        d = json.loads(fetch(url).decode("utf-8", "replace"))
+        page = fetch(url, timeout=15, referer="https://cn.bing.com/images/", direct=True).decode(
+            "utf-8", "replace"
+        )
     except Exception:
         return []
-    out = []
-    for it in d.get("list", []):
-        img = (it.get("img") or "").strip()
-        if not img.startswith("http"):
+
+    out, seen = [], set()
+    for idx, raw in enumerate(re.findall(r'm="(\{[^"]+\})"', page)):
+        try:
+            meta = json.loads(html.unescape(raw))
+        except Exception:
             continue
+        img = (meta.get("murl") or "").strip()
+        if not img.startswith("http") or img in seen:
+            continue
+        seen.add(img)
+        link = (meta.get("purl") or "").strip()
+        site = urllib.parse.urlparse(link).netloc.lower()
         out.append({
             "img": img,
-            "title": (it.get("title") or "")[:80],
-            "link": it.get("link") or "",
-            "site": (it.get("site") or "").lower(),
-            "w": it.get("width") or 0,
-            "h": it.get("height") or 0,
+            "title": (meta.get("t") or "")[:80],
+            "link": link,
+            "site": site,
+            "rank": idx,
         })
-    news = ("sohu.com", "163.com", "qq.com", "ifeng.com", "people.com", "xinhuanet.com",
-            "thepaper.cn", "cctv.com", "chinanews.com", "sina.com", "youth.cn", "cnr.cn",
-            "eol.cn", "chinadaily.com.cn", "huanqiu.com", "stcn.com", "yicai.com")
-    bad = ("zhihu.com", "weibo.com", "bilibili.com", "douban.com", "xiaohongshu.com", "baijiahao")
-    def rank(x):
+
+    # 保持 Bing 相关性排序为主，优先正规新闻媒体，降权低质/社区站点
+    def sort_key(x):
         s = x["site"]
-        tier = 0 if any(n in s for n in news) else (2 if any(b in s for b in bad) else 1)
-        return (tier, -int(x["w"] or 0))
-    out.sort(key=rank)
+        tier = 0 if any(n in s for n in _NEWS_DOMAINS) else (2 if any(b in s for b in _LOW_QUALITY_DOMAINS) else 1)
+        return (tier, x["rank"])
+
+    out.sort(key=sort_key)
     return out
 
 
@@ -230,14 +260,6 @@ def _score_cue(cue_text: str, terms):
     return score
 
 
-def _compute_scale(width: int, height: int) -> float:
-    """按 1280x720 画布自适应缩放：目标宽 62%，高不超过 72%，避免超大原图爆框。"""
-    w = max(1, int(width or FRAME_W))
-    h = max(1, int(height or FRAME_H))
-    target = min(0.9, (FRAME_W * 0.62) / w, (FRAME_H * 0.72) / h)
-    return round(max(0.1, target), 3)
-
-
 def plan_material_timings(
     materials,
     duration: float,
@@ -328,7 +350,7 @@ def plan_material_timings(
             "file": m["file"],
             "start_seconds": start_sec,
             "duration_seconds": item_dur,
-            "scale": _compute_scale(m.get("width", FRAME_W), m.get("height", FRAME_H)),
+            "fit": "cover",
             "position": "center",
             "source_query": m["query"],
             "source_url": m["source_url"],
@@ -341,11 +363,18 @@ def plan_material_timings(
 
 
 def _download_and_validate(cand: dict):
-    """下载单张候选图并做尺寸/纯色/二维码质检（8 秒超时，防慢站卡死）。"""
+    """下载单张候选图并做尺寸/纯色/二维码质检（先直连，失败时回退系统代理）。"""
     iu = cand["img"]
-    try:
-        data = fetch(iu, timeout=IMAGE_FETCH_TIMEOUT, referer="https://image.so.com/")
-    except Exception:
+    referer = cand.get("link") or "https://cn.bing.com/"
+    data = None
+    for direct in (True, False):
+        try:
+            data = fetch(iu, timeout=IMAGE_FETCH_TIMEOUT, referer=referer, direct=direct)
+            if data:
+                break
+        except Exception:
+            continue
+    if not data:
         return None
     info = valid_image(data)
     if not info:
@@ -354,7 +383,7 @@ def _download_and_validate(cand: dict):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="按文稿关键词抓取新闻配图素材")
+    ap = argparse.ArgumentParser(description="按文稿关键词抓取 Bing 最新新闻配图素材")
     ap.add_argument("--article", required=True)
     ap.add_argument("--output-dir", default="mk_video/images")
     ap.add_argument("--srt", default="", help="SRT 字幕文件路径（留空则自动匹配 mk_video/*.srt）")
@@ -374,82 +403,56 @@ def main():
                 p.unlink()
 
     queries = [q.strip() for q in args.queries.split(",") if q.strip()] or article_queries(md)
-    print("🔎 检索词:", " / ".join(queries))
+    print("🔎 Bing 检索词:", " / ".join(queries))
 
     materials, hashes = [], set()
-    # 第一轮每个检索词优先各取 1 张（保证多主题分布以配合字幕位置匹配），
-    # 剩余候选缓存用于第二轮补齐至 max_materials，不增加额外检索请求。
+    # 每个检索词命中最相关、合格的 1 条新闻图即可；仅当只传了 1 个词时按 max_materials 选取
     per_query_cap = 1 if len(queries) > 1 else args.max_materials
-    backfill_pool = []
 
-    def accept_downloaded(q: str, cand: dict, data: bytes, info: tuple) -> bool:
-        digest = hashlib.md5(data).hexdigest()
-        if digest in hashes:
-            return False
-        hashes.add(digest)
-        ext = "png" if "png" in (info[2] or "").lower() else "jpg"
-        name = f"pic_{len(materials) + 1:02d}_{digest[:8]}.{ext}"
-        (outdir / name).write_bytes(data)
-        materials.append({"file": name, "query": q, "source_url": cand["img"],
-                          "source_page": cand.get("link", ""), "title": cand.get("title", ""),
-                          "width": info[0], "height": info[1], "bytes": len(data)})
-        print(f"   ✅ {name} {info[0]}x{info[1]} {len(data)//1024}KB")
-        return True
-
-    def take_from_candidates(pool: ThreadPoolExecutor, q: str, cands: list, cap: int, ready_items: list):
-        """按 4 线程分批并发下载校验，优先复用同批已下载的合法缓存，避免回填重复下载。"""
+    def pick_from_candidates(q: str, cands: list, cap: int) -> int:
         taken = 0
-        while ready_items and taken < cap and len(materials) < args.max_materials:
-            cand, data, info = ready_items.pop(0)
-            if accept_downloaded(q, cand, data, info):
-                taken += 1
-
-        pos = 0
-        while pos < len(cands) and taken < cap and len(materials) < args.max_materials:
-            batch = cands[pos : pos + DOWNLOAD_WORKERS]
-            pos += len(batch)
-            for item in pool.map(_download_and_validate, batch):
-                if item is None:
-                    continue
-                cand, data, info = item
-                if taken < cap and len(materials) < args.max_materials:
-                    if accept_downloaded(q, cand, data, info):
-                        taken += 1
-                else:
-                    ready_items.append(item)
-        return taken, cands[pos:], ready_items
-
-    with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as dl_pool:
-        for i, q in enumerate(queries):
-            if len(materials) >= args.max_materials:
+        for cand in cands:
+            if taken >= cap or len(materials) >= args.max_materials:
                 break
-            if i:
-                time.sleep(4)          # 360 接口有频率限制，逐词之间留间隔
-            cands = so360_images(q)
-            if not cands:
-                time.sleep(6)
-                cands = so360_images(q)
-            print(f"  「{q}」候选 {len(cands)} 张")
-            _taken, rem, ready = take_from_candidates(dl_pool, q, cands, per_query_cap, [])
-            if rem or ready:
-                backfill_pool.append((q, rem, ready))
+            item = _download_and_validate(cand)
+            if item is None:
+                continue
+            cand, data, info = item
+            digest = hashlib.md5(data).hexdigest()
+            if digest in hashes:
+                continue
+            hashes.add(digest)
+            ext = "png" if "png" in (info[2] or "").lower() else "jpg"
+            name = f"pic_{len(materials) + 1:02d}_{digest[:8]}.{ext}"
+            (outdir / name).write_bytes(data)
+            materials.append({
+                "file": name,
+                "query": q,
+                "source_url": cand["img"],
+                "source_page": cand.get("link", ""),
+                "title": cand.get("title", ""),
+                "width": info[0],
+                "height": info[1],
+                "bytes": len(data),
+            })
+            site = cand.get("site") or "bing"
+            print(f"   ✅ {name} {info[0]}x{info[1]} {len(data)//1024}KB [{site}] {cand.get('title','')[:36]}")
+            taken += 1
+        return taken
 
-        # 若首轮未凑满 max_materials，优先消耗已下载缓存，再从剩余候选中轮询补齐
-        while len(materials) < args.max_materials and backfill_pool:
-            progressed = False
-            next_pool = []
-            for q, rem, ready in backfill_pool:
-                if len(materials) >= args.max_materials:
-                    next_pool.append((q, rem, ready))
-                    continue
-                taken, leftover, ready_left = take_from_candidates(dl_pool, q, rem, 1, ready)
-                if taken > 0:
-                    progressed = True
-                if leftover or ready_left:
-                    next_pool.append((q, leftover, ready_left))
-            backfill_pool = next_pool
-            if not progressed:
-                break
+    for i, q in enumerate(queries):
+        if len(materials) >= args.max_materials:
+            break
+        if i:
+            time.sleep(BING_QUERY_INTERVAL)
+        # 优先近 7 天大图宽屏新闻图；若该词近 7 天无合格图，放宽为不限时间大图宽屏
+        cands = bing_images(q, recent_only=True)
+        print(f"  「{q}」Bing 近7天候选 {len(cands)} 条")
+        taken = pick_from_candidates(q, cands, per_query_cap)
+        if taken < per_query_cap and len(materials) < args.max_materials:
+            fallback_cands = bing_images(q, recent_only=False)
+            print(f"  「{q}」放宽时效候选 {len(fallback_cands)} 条")
+            pick_from_candidates(q, fallback_cands, per_query_cap - taken)
 
     if not materials:
         print("❌ 未获取到可用图片")
@@ -485,7 +488,7 @@ def main():
         "srt": str(srt_path) if srt_path else "",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "video_duration": round(dur, 3),
-        "source": "so360",
+        "source": "bing",
         "materials": items,
     }
     (outdir / "materials.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
