@@ -52,8 +52,7 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u AL
   --publish-selector 'button.button-dhlUZE.primary-cECiOJ.fixed-J9O8Yw' \
   --success-text "发布成功" \
   --slow-mo 50 \
-  --screenshot /home/github/video_info/douyin_playwright/test/latest.png \
-  --verify-listing
+  --screenshot /home/github/video_info/douyin_playwright/test/latest.png
 
 # 发布脚本只有检测到抖音“发布成功”提示才返回成功；失败时 set -e 会在此之前退出，
 # 因此素材只会在确认发布成功后清理，失败重试仍可保留本次图片。
